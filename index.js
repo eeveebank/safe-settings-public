@@ -21,7 +21,7 @@ let deploymentConfig
 
 module.exports = (robot, { addHandler }, Settings = require('./lib/settings')) => {
   metrics.exposeMetrics(addHandler, '/metrics')
-  addDisableReviewDelegationRoute(robot, addHandler, loadYamlFileSystem)
+  addDisableReviewDelegationRoute(robot, addHandler)
 
   let appSlug = 'safe-settings'
   async function syncAllSettings (nop, context, repo = context.repo(), ref) {
@@ -97,31 +97,6 @@ module.exports = (robot, { addHandler }, Settings = require('./lib/settings')) =
         const nopcommand = new NopCommand(filename, context.repo(), null, e, 'ERROR')
         robot.log.error(`NOPCOMMAND ${JSON.stringify(nopcommand)}`)
         Settings.handleError(nop, context, context.repo(), deploymentConfig, ref, nopcommand)
-      } else {
-        throw e
-      }
-    }
-  }
-
-  async function syncTeamSettings (nop, context, repo = context.repo(), ref) {
-    try {
-      deploymentConfig = await loadYamlFileSystem()
-      robot.log.debug(`deploymentConfig is ${JSON.stringify(deploymentConfig)}`)
-      const configManager = new ConfigManager(context, ref)
-      const runtimeConfig = await configManager.loadGlobalSettingsYaml()
-      const config = Object.assign({}, deploymentConfig, runtimeConfig)
-      robot.log.debug(`config for ref ${ref} is ${JSON.stringify(config)}`)
-      return Settings.syncTeams(nop, context, repo, config, ref)
-    } catch (e) {
-      if (nop) {
-        let filename = env.SETTINGS_FILE_PATH
-        if (!deploymentConfig) {
-          filename = env.DEPLOYMENT_CONFIG_FILE
-          deploymentConfig = {}
-        }
-        const nopcommand = new NopCommand(filename, repo, null, e, 'ERROR')
-        robot.log.error(`NOPCOMMAND ${JSON.stringify(nopcommand)}`)
-        Settings.handleError(nop, context, repo, deploymentConfig, ref, nopcommand)
       } else {
         throw e
       }
@@ -205,40 +180,12 @@ module.exports = (robot, { addHandler }, Settings = require('./lib/settings')) =
     }))
   }
 
-  function getAllChangedTeamConfigs (payload, owner) {
-    const pattern = new Glob('.github/teams/*.yml')
-
-    const getMatchingFiles = (commits, type) =>
-      commits.flatMap((c) => c[type].filter((file) => pattern.test(file)))
-
-    const changes = [
-      ...getMatchingFiles(payload.commits, 'added'),
-      ...getMatchingFiles(payload.commits, 'modified')
-    ]
-
-    return changes.map((file) => ({
-      owner,
-      team: file.match(/([^/]+)\.yml$/)[1]
-    }))
-  }
-
   function getChangedRepoConfigName (files, owner, pattern = new Glob('.github/repos/*.yml')) {
     const modifiedFiles = files.filter((s) => pattern.test(s))
 
     return modifiedFiles.map((modifiedFile) => ({
       repo: modifiedFile.match(/([^/]+)\.yml$/)[1],
       owner
-    }))
-  }
-
-  function getChangedTeamConfigName (files, owner) {
-    const pattern = new Glob('.github/teams/*.yml')
-    const modifiedFiles = files.filter((file) => pattern.test(file))
-
-    return modifiedFiles.map((modifiedFile) => ({
-      repo: env.ADMIN_REPO,
-      owner,
-      team: modifiedFile.match(/([^/]+)\.yml$/)[1]
     }))
   }
 
@@ -329,25 +276,15 @@ module.exports = (robot, { addHandler }, Settings = require('./lib/settings')) =
 
     let repoChanges = getAllChangedRepoConfigs(payload, context.repo().owner)
     let subOrgChanges = getAllChangedSubOrgConfigs(payload)
-    let teamChanges = getAllChangedTeamConfigs(payload, context.repo().owner)
 
     repoChanges = repoChanges.filter((repo, index, entries) => entries.findIndex((entry) => entry.repo === repo.repo) === index)
     subOrgChanges = subOrgChanges.filter((subOrg, index, entries) => entries.findIndex((entry) => entry.name === subOrg.name) === index)
-    teamChanges = teamChanges.filter((team, index, entries) => entries.findIndex((entry) => entry.team === team.team) === index)
 
     robot.log.debug(`deduped repos ${JSON.stringify(repoChanges)}`)
     robot.log.debug(`deduped subOrgs ${JSON.stringify(subOrgChanges)}`)
-    robot.log.debug(`deduped teams ${JSON.stringify(teamChanges)}`)
 
-    const syncs = []
-    if (teamChanges.length > 0) {
-      syncs.push(...teamChanges.map((team) => syncTeamSettings(false, context, team)))
-    }
     if (repoChanges.length > 0 || subOrgChanges.length > 0) {
-      syncs.push(syncSelectedSettings(false, context, repoChanges, subOrgChanges))
-    }
-    if (syncs.length > 0) {
-      return Promise.all(syncs)
+      return syncSelectedSettings(false, context, repoChanges, subOrgChanges)
     }
 
     robot.log.debug(`No changes in '${Settings.FILE_PATH}' detected, returning...`)
@@ -418,7 +355,8 @@ module.exports = (robot, { addHandler }, Settings = require('./lib/settings')) =
   const member_change_events = [
     'member',
     'team.added_to_repository',
-    'team.removed_from_repository'
+    'team.removed_from_repository',
+    'team.edited'
   ]
 
   robot.on(member_change_events, async context => {
@@ -655,23 +593,11 @@ module.exports = (robot, { addHandler }, Settings = require('./lib/settings')) =
       return syncAllSettings(true, context, context.repo(), pull_request.head.ref)
     }
 
-    const teamChanges = getChangedTeamConfigName(files, context.repo().owner)
-    const teamModified = teamChanges.length > 0
-
     const repoChanges = getChangedRepoConfigName(files, context.repo().owner)
     const repoModified = repoChanges.length > 0
 
     const subOrgChanges = getChangedSubOrgConfigName(files)
     const subOrgModified = subOrgChanges.length > 0
-
-    if (teamModified && (repoModified || subOrgModified)) {
-      robot.log.debug('Changes detected across suborg/repos/teams folders, doing a full synch...')
-      return syncAllSettings(true, context, context.repo(), pull_request.head.ref)
-    }
-
-    if (teamModified) {
-      return Promise.all(teamChanges.map((team) => syncTeamSettings(true, context, team, pull_request.head.ref)))
-    }
 
     if (repoModified || subOrgModified) {
       return syncSelectedSettings(true, context, repoChanges, subOrgChanges, pull_request.head.ref)
@@ -724,22 +650,6 @@ module.exports = (robot, { addHandler }, Settings = require('./lib/settings')) =
     return syncSettings(false, context)
   })
 
-  robot.on(['team.created', 'team.edited'], async context => {
-    robot.log.info(`team.${context.payload.action} event for ${context.payload.team.slug}`)
-    const repo = {
-      repo: env.ADMIN_REPO,
-      owner: context.payload.organization.login,
-      team: context.payload.team.slug
-    }
-
-    const enhancedContext = {
-      ...context,
-      // Workaround: this is required deep in configManager
-      repo: () => repo
-    }
-
-    return syncTeamSettings(false, enhancedContext)
-  })
   if (process.env.CRON) {
     /*
     # ┌────────────── second (optional)

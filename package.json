@@ -26,7 +26,6 @@
   "license": "ISC",
   "dependencies": {
     "@apidevtools/json-schema-ref-parser": "^14.2.1",
-    "@octokit/plugin-paginate-graphql": "^5.2.4",
     "@opentelemetry/api": "^1.7.0",
     "@opentelemetry/auto-instrumentations-node": "^0.78.0",
     "@opentelemetry/core": "^2.9.0",
